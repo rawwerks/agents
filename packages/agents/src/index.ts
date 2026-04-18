@@ -1578,6 +1578,11 @@ export class Agent<
    * @param excludeIds Additional connection IDs to exclude (e.g. the source)
    */
   private _broadcastProtocol(msg: string, excludeIds: string[] = []) {
+    // Facets share the parent DO's WebSocket registry: getConnections()
+    // returns parent-owned sockets, so any broadcast from a facet throws
+    // "Cannot perform I/O on behalf of a different Durable Object".
+    // Sub-agents are RPC-only — no WS clients of their own — so skip.
+    if (this._isFacet) return;
     const exclude = [...excludeIds];
     for (const conn of this.getConnections()) {
       if (!this.isConnectionProtocolEnabled(conn)) {
@@ -3489,6 +3494,34 @@ export class Agent<
   }
 
   /**
+   * Initialize this agent as a facet (sub-agent) in a single RPC call.
+   *
+   * Called by {@link subAgent} on the child stub. Runs entirely inside
+   * the child's isolate, so every storage write and `onStart()` I/O is
+   * owned by the child DO — avoiding the "Cannot perform I/O on behalf
+   * of a different Durable Object" error that hits when the parent
+   * constructs a Request and fetches it on the child stub.
+   *
+   * Order matters: we set `_isFacet` and persist `cf_agents_is_facet`
+   * BEFORE triggering initialization, so the first `onStart()` run
+   * (which calls `broadcastMcpServers`) sees the facet flag and skips
+   * broadcasts that would touch the parent DO's WebSocket registry.
+   *
+   * @internal - Called by subAgent(), do not call directly
+   */
+  async _cf_initAsFacet(name: string): Promise<void> {
+    // Mark as facet FIRST so onStart's broadcastMcpServers() no-ops
+    // the WebSocket iteration that would otherwise cross DO boundaries.
+    this._isFacet = true;
+    await this.ctx.storage.put("cf_agents_is_facet", true);
+    // Seed partyserver's name storage key so #hydrateNameFromStorage()
+    // picks it up (same key partyserver's setName() writes).
+    await this.ctx.storage.put("__ps_name", name);
+    // Trigger initialization (onStart) from inside the child isolate.
+    await this.__unsafe_ensureInitialized();
+  }
+
+  /**
    * Get or create a named sub-agent — a child Durable Object (facet)
    * with its own isolated SQLite storage running on the same machine.
    *
@@ -3515,8 +3548,8 @@ export class Agent<
     const ctx = this.ctx as unknown as Partial<FacetCapableCtx>;
     if (!ctx.facets || !ctx.exports) {
       throw new Error(
-        'subAgent() requires the "experimental" compatibility flag. ' +
-          "Add it to your wrangler.jsonc compatibility_flags."
+        "subAgent() requires Durable Object Facets support. " +
+          "ctx.facets / ctx.exports are not available in this runtime."
       );
     }
     if (!ctx.exports[cls.name]) {
@@ -3533,19 +3566,13 @@ export class Agent<
       class: ctx.exports![cls.name] as DurableObjectClass
     }));
 
-    // Trigger Server initialization (setName → onStart) via fetch,
-    // same pattern as getAgentByName / getServerByName.
-    const req = new Request(
-      "http://dummy-example.cloudflare.com/cdn-cgi/partyserver/set-name/"
-    );
-    req.headers.set("x-partykit-room", name);
-    await stub.fetch(req).then((res) => res.text());
-
-    // Mark the child as a facet so scheduling methods throw
-    // a clear error instead of crashing on setAlarm().
+    // Initialize the facet via a single RPC call that runs inside the
+    // child's isolate. This sets the facet marker, seeds partyserver's
+    // name storage, and triggers onStart — all without handing native
+    // I/O (like a Request object) across DO boundaries.
     await (
-      stub as unknown as { _cf_markAsFacet(): Promise<void> }
-    )._cf_markAsFacet();
+      stub as unknown as { _cf_initAsFacet(name: string): Promise<void> }
+    )._cf_initAsFacet(name);
 
     return stub as unknown as SubAgentStub<T>;
   }
@@ -3566,7 +3593,7 @@ export class Agent<
     const ctx = this.ctx as unknown as Partial<FacetCapableCtx>;
     if (!ctx.facets) {
       throw new Error(
-        'abortSubAgent() requires the "experimental" compatibility flag.'
+        "abortSubAgent() requires Durable Object Facets support."
       );
     }
     const facetKey = `${cls.name}\0${name}`;
@@ -3586,7 +3613,7 @@ export class Agent<
     const ctx = this.ctx as unknown as Partial<FacetCapableCtx>;
     if (!ctx.facets) {
       throw new Error(
-        'deleteSubAgent() requires the "experimental" compatibility flag.'
+        "deleteSubAgent() requires Durable Object Facets support."
       );
     }
     const facetKey = `${cls.name}\0${name}`;
