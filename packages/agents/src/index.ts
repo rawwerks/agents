@@ -1592,6 +1592,46 @@ export class Agent<
     this.broadcast(msg, exclude);
   }
 
+  /**
+   * Broadcast a message to all connected WebSocket clients.
+   *
+   * When this agent is running as a facet (sub-agent), it shares the
+   * parent DO's WebSocket registry via `ctx.getWebSockets()`. Iterating
+   * that registry from the child isolate throws "Cannot perform I/O
+   * on behalf of a different Durable Object". Sub-agents are RPC-only
+   * and have no WebSocket clients of their own, so every broadcast
+   * path (including Think's chat-streaming broadcasts, workflow
+   * broadcasts, etc.) becomes a silent no-op on a facet.
+   *
+   * @param msg Message to broadcast
+   * @param without Optional list of connection IDs to exclude
+   */
+  override broadcast(
+    msg: string | ArrayBuffer | ArrayBufferView,
+    without?: string[]
+  ): void {
+    if (this._isFacet) return;
+    super.broadcast(msg, without);
+  }
+
+  /**
+   * Iterate connected WebSocket clients.
+   *
+   * Facets share the parent DO's WebSocket registry via
+   * `ctx.getWebSockets()`; iterating from the child isolate would
+   * touch parent-owned sockets. Return an empty iterator so facet
+   * code that loops connections finds nothing rather than crossing
+   * DO boundaries.
+   */
+  override getConnections<TState = unknown>(
+    tag?: string
+  ): Iterable<Connection<TState>> {
+    if (this._isFacet) {
+      return [] as Iterable<Connection<TState>>;
+    }
+    return super.getConnections<TState>(tag);
+  }
+
   private _setStateInternal(
     nextState: State,
     source: Connection | "server" = "server"
